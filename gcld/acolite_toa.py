@@ -13,7 +13,10 @@ import logging
 
 _logger = logging.getLogger('Combine ACOLITE TOA')
 
-def combine_toa(l1r_dir,output_dir, sensor='PLE_MSI',aoi_name='none', remove_temp=False, cog=True):
+## cog defaults to False: GDAL's COG driver (3.6 at least) drops non-default metadata
+## domains, and GAAC's ACOTOA reader needs the band_names / geometry / sensor ones
+## written below. A tiled, compressed GTiff keeps them.
+def combine_toa(l1r_dir,output_dir, sensor='PLE_MSI',aoi_name='none', remove_temp=False, cog=False):
     '''
     combine tif files as one in acolite output dir,
     '''
@@ -71,7 +74,9 @@ def combine_toa(l1r_dir,output_dir, sensor='PLE_MSI',aoi_name='none', remove_tem
     with rasterio.open(tifs[0]) as src:
         meta = src.meta
         tags = src.tags()
-    resolution = int(meta['transform'][0])
+    ## round, not int(): ACOLITE's grid gives 9.999999999999998 for a 10 m S2 pixel, and the
+    ## resolution in the file name is what GAAC's ACOTOA reader uses
+    resolution = int(round(abs(meta['transform'][0])))
     # print(meta)
 
     out_f = pjoin(output_dir, f'{pre}_L1TOA_{datestr}_{aoi_name}_{resolution}m.tif')

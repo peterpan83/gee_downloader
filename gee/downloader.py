@@ -16,13 +16,20 @@ from downloader import Downloader
 class GEEDownloader(Downloader):
     def __init__(self, **config):
         project_id = config['global']['project_id']
+        ## a service-account key (JSON) given by the caller - e.g. a web platform running each user's downloads on that
+        ## user's own Earth Engine project - wins over the machine's `earthengine authenticate` login
+        key_file = config['global'].get('service_account_key') or os.environ.get('GEE_SERVICE_ACCOUNT_KEY')
         try:
-            ee.Initialize(project=project_id)
+            if key_file:
+                ee.Initialize(ee.ServiceAccountCredentials(None, key_file=key_file), project=project_id)
+            else:
+                ee.Initialize(project=project_id)
         except Exception as e:
-            print('try authenticate')
-            ee.Authenticate()
-            ee.Initialize(project=project_id)
-            sys.exit(-1)
+            ## never start an interactive login here: this runs unattended (batch, web worker)
+            print(f'EE_INIT_ERROR: {e}', flush=True)
+            print('Earth Engine login failed: run `earthengine authenticate` on this machine, or give a service-account key '
+                  '(GLOBAL/GEE service_account_key or $GEE_SERVICE_ACCOUNT_KEY)', flush=True)
+            sys.exit(3)
         super(GEEDownloader, self).__init__(**config)
 
         ## an overpass clipping one corner of the AOI produces a mostly empty file that is

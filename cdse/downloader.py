@@ -49,12 +49,19 @@ class CDSEDownloader(Downloader):
         super().__init__(**config)
 
         cdse_cfg = config.get("cdse") or {}
-        self.username = config["global"].get("cdse_username") or cdse_cfg.get("username")
-        self.password = config["global"].get("cdse_password") or cdse_cfg.get("password")
+        ## The environment wins over the config file: main.py copies the config into
+        ## save_dir for reproducibility, so a password written there ends up next to
+        ## the data. Callers that share the output folder pass CDSE_USERNAME /
+        ## CDSE_PASSWORD instead.
+        self.username = (os.environ.get("CDSE_USERNAME") or config["global"].get("cdse_username")
+                         or cdse_cfg.get("username"))
+        self.password = (os.environ.get("CDSE_PASSWORD") or config["global"].get("cdse_password")
+                         or cdse_cfg.get("password"))
 
         if not self.username or not self.password:
             raise ValueError(
-                "CDSE credentials required: set cdse_username / cdse_password in [GLOBAL] or [CDSE]"
+                "CDSE credentials required: set cdse_username / cdse_password in [GLOBAL] or [CDSE], "
+                "or the CDSE_USERNAME / CDSE_PASSWORD environment variables"
             )
 
         self.remove_downloaded = config["global"].get("remove_downloaded", False)
