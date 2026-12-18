@@ -129,6 +129,21 @@ end_date:   '10-20'   # MM-DD
 
 Cross-year windows (e.g. `start_date: '12-01'`, `end_date: '02-28'`) are handled correctly — the end falls in year+1.
 
+### Speed options (GEE backend)
+
+Set in the `GEE` block (all optional; the defaults keep the old behaviour except where noted):
+
+| Key | Default | What it does |
+|---|---|---|
+| `skip_scene_stats` | `auto` | The per-scene cloud / snow-ice statistics (an Earth Engine reduction, 10–15 s a scene) only decide whether to skip a date. `auto` = skipped when `cloud_percentage` and `snowice_percentage` are both 100 (nothing would be skipped); no `cloud_percentage` tag is then written. |
+| `download_threads` | `1` | Sub-cells downloaded at the same time (failed / busy requests are retried with a back-off). 6–8 is a good start; Earth Engine limits concurrent requests per project. |
+| `use_footprint` | `true` | Skip the sub-cells outside each image's footprint, and shrink each request to the part inside it. |
+| `group_by_date` | `false` | With a `date_csv`: download each date ONCE for all AOIs of that date (only the sub-cells touching an AOI), then cut every AOI out of it. Same output files, names and tags as the per-AOI path. Needs `skip_scene_stats`. |
+| `merge_workers` | `1` | Processes cutting the AOIs of a date (`group_by_date`). Each uses up to ~1 GB. |
+| `mtd_cache_dir` | none | Folder keeping every Sentinel-2 granule's `MTD_TL.xml` and its interpolated viewing / solar angles (`obs_geo_pixel`) by product id, shared by every run and process. Without it each AOI recomputes them (~3 s a granule). The metadata is fetched from the public bucket over HTTPS, `gsutil` / BigQuery stay as fallbacks. |
+
+Per asset, `pixel_bytes: 2` declares uint16 pixels (Sentinel-2 L1C / L2A): the request is cast to uint16 and the sub-cells are sized for it. Earth Engine counts each pixel of each band as its type's size + 1 byte, and the sub-cell width now accounts for the latitude (a degree of longitude is cos(lat) shorter), so far fewer requests are needed at high latitudes.
+
 ## Supported assets
 
 `S2_L1TOA`, `S2_L2SURF`, `S2_L2RGB`, `LC08_L1TOA`, `LC09_L1TOA`, `S1_L1C`, `S3_L1TOA`, `ALPHAEARTH_V1`

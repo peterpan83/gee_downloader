@@ -3,6 +3,10 @@ import pickle
 import sys
 
 import requests
+import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import shutil
 import numpy as np
@@ -11,7 +15,7 @@ from scipy.ndimage import zoom
 import ee
 import rasterio
 from rasterio.transform import Affine
-from shapely.geometry import MultiPolygon
+from shapely.geometry import MultiPolygon, Polygon, box, shape
 
 from utils import merge_tifs, mosaic_tifs
 from .exceptions import (DownloadDirIncompleteError, NoGoodTifsError, NoEEIntersectionBandsError,
@@ -54,42 +58,114 @@ def gen_subcells(cell_geometry: MultiPolygon, x_step=0.1, y_step=0.1, x_overlap=
     return x, y
 
 
-def download_images_roi(images: ee.ImageCollection, grids, save_dir, bands=None, resolution=10, image_transform=None):
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+_EE_LOCK = threading.Lock()     ## Earth Engine API calls one at a time; the pixel GETs (the slow part) run in parallel
+
+
+def footprint_of(info):
+    '''The image's footprint (shapely, lon/lat) from its getInfo() dict, or None.'''
+    fp = (info.get('properties') or {}).get('system:footprint')
+    if not fp:
+        return None
+    try:
+        geom = Polygon(fp['coordinates']) if fp.get('type') == 'LinearRing' else shape(fp)
+        return geom if geom.is_valid else geom.buffer(0)
+    except Exception:
+        return None
+
+
+def _fetch_cell(img, bands_c, ee_c, resolution, o_f, retries=4):
+    '''One sub-cell of one image -> o_f. Returns None, or the error after the retries.
+
+    Busy / server errors (429, 5xx, transient Earth Engine errors) are retried with a back-off, so running several
+    requests at once does not punch holes into the mosaic when Earth Engine pushes back. The file is written under a
+    temporary name first: a half-written .tif never looks like a finished sub-cell.'''
+    err = None
+    for attempt in range(retries):
+        try:
+            with _EE_LOCK:
+                url = img.getDownloadURL({
+                    'name': 'multi_band',
+                    'bands': bands_c,
+                    'region': ee_c,
+                    'scale': resolution,
+                    'filePerBand': False,
+                    'format': 'GEO_TIFF'})
+            response = requests.get(url, timeout=600)
+        except Exception as e:
+            err = str(e)
+            if 'request size' in err.lower() or 'must be less than' in err.lower():
+                return err                          ## too large: retrying cannot help
+        else:
+            if response.status_code == 200:
+                tmp = o_f + '.part'
+                with open(tmp, 'wb') as f:
+                    f.write(response.content)
+                try:
+                    fix_raster_upsidedown(tmp, output_tif=tmp)
+                except Exception as e:
+                    os.remove(tmp)
+                    return f'fix_raster_upsidedown error {e}'
+                os.replace(tmp, o_f)
+                return None
+            ## an error body written straight to a .tif used to fail later and silently
+            ## leave a hole in the mosaic; say which cell failed and why instead
+            err = f'HTTP {response.status_code}: {response.text[:200]}'
+            if response.status_code not in _RETRY_STATUS:
+                return err
+        time.sleep(min(60.0, 2.0 * 2 ** attempt + random.random()))
+    return err
+
+
+def download_images_roi(images: ee.ImageCollection, grids, save_dir, bands=None, resolution=10, image_transform=None,
+                        threads=1, cell_ids=None, use_footprint=False, pixel_type=None, failed=None, need=None):
     '''
     @grids ee_small_cells and ee_small_cells_box
     @bands, for s2 ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B10', 'B11', 'QA60']
     @image_transform, optional ee.Image -> ee.Image function applied right after each image is
     fetched by id, before band introspection/selection. Used to derive computed bands (e.g. the
     S1 VV/VH ratio) that don't exist on the raw source image.
+    @threads, how many sub-cells are downloaded at the same time (1 = one after another, as before)
+    @cell_ids, only these sub-cells (indices into grids); None = all
+    @use_footprint, skip the sub-cells outside an image's footprint (they only ever gave empty files)
+    @need, optional shapely geometry (lon/lat) of what is really wanted (e.g. the union of the AOIs of a date): each
+    request is shrunk to the bounding box of sub-cell x need x the image's footprint, so a sub-cell overlapping one AOI
+    corner or the edge of a granule no longer asks for its whole box
+    @failed, a list: (image name, sub-cell index) of every request that failed is appended to it
+    @pixel_type, 'uint16' casts the image before the request (Sentinel-2 L1C/L2A are uint16 already: it makes sure
+    the request size matches the pixel budget the grid was made for)
+
+    A sub-cell whose file is already in save_dir is not downloaded again, so a rerun only fetches what failed.
     '''
-    # xs, ys = gen_subcells(roi_geo, x_step=0.1, y_step=0.1)
-    # ee_small_cells = [ee.Geometry.Rectangle([x[0], y[0], x[1], y[1]]) for x in xs for y in ys]
-    # ee_small_cells_box = [([x[0], y[0], x[1], y[1]]) for x in xs for y in ys]
     ee_small_cells, ee_small_cells_box = grids
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
 
-    # print(images)
-    img_count = len(images.getInfo()['features'])
-    info_s = glob.glob(os.path.join(save_dir, '*.pickle'))
+    features = images.getInfo()['features']            ## once: it used to be asked again for every image
+    img_count = len(features)
+    infos = {}
+    for feat in features:
+        _id = feat['id']
+        _id_name = _id.split('/')[-1]
+        pf = os.path.join(save_dir, f'{_id_name}_info.pickle')
+        if os.path.exists(pf):
+            with open(pf, 'rb') as f:
+                infos[_id] = pickle.load(f)
+            continue
+        img = ee.Image(_id)
+        if image_transform is not None:
+            img = image_transform(img)
+        info = img.getInfo()
+        with open(pf, 'wb') as f:
+            pickle.dump(info, f, pickle.HIGHEST_PROTOCOL)
+        infos[_id] = info
+
     bands_all = None
-    download  = True
-    if len(info_s) == img_count:
-        for _ in info_s:
-            with open(_, 'rb') as f:
-                info = pickle.load(f)
-            bands_all = set([_['id'] for _ in info['bands']]) if bands_all is None \
-                else bands_all.intersection(set([_['id'] for _ in info['bands']]))
-        download = False
-
-    else:
-        ## redownload
-        for i in range(img_count):
-            _id = images.getInfo()['features'][i]['id']
-            img = ee.Image(_id)
-            if image_transform is not None:
-                img = image_transform(img)
-            info = img.getInfo()
-            bands_all = set([_['id'] for _ in info['bands']]) if bands_all is None \
-                else bands_all.intersection(set([_['id'] for _ in info['bands']]))
+    for info in infos.values():
+        bands_all = set([_['id'] for _ in info['bands']]) if bands_all is None \
+            else bands_all.intersection(set([_['id'] for _ in info['bands']]))
+    if bands_all is None:
+        bands_all = set()
     if bands is None:
         bands = sorted(list(bands_all))
         bands_c = bands.copy()
@@ -98,67 +174,62 @@ def download_images_roi(images: ee.ImageCollection, grids, save_dir, bands=None,
         for _ in bands:
             if _ not in bands_all:
                 bands_c.remove(_)
-    # bands_c = ['VV', 'VH', 'angle']
     if len(bands_c) == 0 or bands_c==['angle']:
         raise NoEEIntersectionBandsError()
 
-    if not download:
-        return 1, bands_c
-
     ### download
-
-    for i in range(img_count):
-        # if i==0:
-        #     continue
-        _id = images.getInfo()['features'][i]['id']
+    todo = []
+    ids = range(len(ee_small_cells)) if cell_ids is None else cell_ids
+    for feat in features:
+        _id = feat['id']
+        _id_name = _id.split('/')[-1]
         img = ee.Image(_id)
         if image_transform is not None:
             img = image_transform(img)
-        info = img.getInfo()
-        _id_name = _id.split('/')[-1]
-        if not os.path.exists(save_dir):
-            os.makedirs(save_dir)
-        with open(os.path.join(save_dir, f'{_id_name}_info.pickle'), 'wb') as f:
-            pickle.dump(info, f, pickle.HIGHEST_PROTOCOL)
-        # print(_id.split('/')[-1][:8] + '_' + _id.split('_')[-1])
-
-        # name = _id_name[:8] + '_' + _id.split('_')[-1]
+        if pixel_type == 'uint16':
+            img = img.select(bands_c).toUint16()
+        fp = footprint_of(infos[_id]) if use_footprint else None
         name = _id_name
         if name.find('_') < 0:
             name = '00_'+name
-        for j, (ee_c, ee_c_b) in enumerate(zip(ee_small_cells, ee_small_cells_box)):
-            try:
-                url = img.getDownloadURL({
-                    'name': 'multi_band',
-                    'bands': bands_c,
-                    'region': ee_c,
-                    'scale': resolution,
-                    'filePerBand': False,
-                    'format': 'GEO_TIFF'})
-
-            except Exception as e:
-                print(ee_c_b, e)
-                continue
-            # print(url)
-            print(f'downloading {url}')
-            response = requests.get(url)
-            if response.status_code != 200:
-                ## an error body written straight to a .tif used to fail later and silently
-                ## leave a hole in the mosaic; say which cell failed and why instead
-                print(f'cell {j}: GEE returned HTTP {response.status_code}: {response.text[:200]}')
+        for j in ids:
+            sub = box(*ee_small_cells_box[j])
+            if fp is not None and not fp.intersects(sub):
                 continue
             o_f = os.path.join(save_dir, name + '_' + str(j) + '.tif')
-            with open(o_f, 'wb') as f:
-                f.write(response.content)
-
-
-            try:
-                fix_raster_upsidedown(o_f,output_tif=o_f)
-            except Exception as e:
-                print('fix_raster_upsidedown error',e)
-                os.remove(o_f)
+            if os.path.exists(o_f):
                 continue
+            ee_c, ee_c_b = ee_small_cells[j], ee_small_cells_box[j]
+            if need is not None or fp is not None:
+                part = sub
+                if need is not None:
+                    part = part.intersection(need)
+                if fp is not None and not part.is_empty:
+                    part = part.intersection(fp)
+                if part.is_empty or part.area == 0:
+                    continue
+                ## a 0.0005 deg (~50 m) margin: the request is snapped to the image's pixel grid
+                b = part.buffer(0.0005).envelope.intersection(sub).bounds
+                ee_c, ee_c_b = ee.Geometry.Rectangle(list(b)), list(b)
+            todo.append((img, ee_c, ee_c_b, j, o_f, name))
 
+    t0 = time.time()
+    def _one(task):
+        img, ee_c, ee_c_b, j, o_f, name = task
+        err = _fetch_cell(img, bands_c, ee_c, resolution, o_f)
+        if err is not None:
+            print(f'cell {j} {ee_c_b}: {err}', flush=True)
+            if failed is not None:
+                failed.append((name, j))
+        return err is None
+    if threads > 1 and len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            ok = list(pool.map(_one, todo))
+    else:
+        ok = [_one(t) for t in todo]
+    if todo:
+        print(f'downloaded {sum(ok)}/{len(todo)} sub-cells of {img_count} image(s) in {time.time() - t0:.1f} s '
+              f'({threads} at a time)', flush=True)
 
     return 1, bands_c
 

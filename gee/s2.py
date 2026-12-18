@@ -1,5 +1,6 @@
 import os,sys, glob
 import subprocess
+import shutil
 import json
 import re
 import numpy as np
@@ -562,34 +563,132 @@ def query_mtd_tl_url(product_id):
 
     cache[product_id] = url
     try:
-        with open(cache_f, 'w') as f:
+        tmp = f'{cache_f}.{os.getpid()}.part'
+        with open(tmp, 'w') as f:
             json.dump(cache, f, indent=1)
+        os.replace(tmp, cache_f)
     except Exception as e:
         print(f'could not update index cache {cache_f}: {e}')
     return url
 
 
+## Where the granule metadata (MTD_TL.xml) of every product already fetched is kept, by product id. Every AOI cell of
+## the same acquisition + tile needs the same file; without the cache it was fetched again for each of them.
+## None = no cache (each download folder fetches its own copy, as before). Set by GEEDownloader from the config.
+MTD_CACHE_DIR = None
+_GCS_HTTP = 'https://storage.googleapis.com'
+
+
+def _http_mtd_tl(product_id, dst_file):
+    '''MTD_TL.xml of a product straight from the public bucket over HTTPS (no gsutil start-up, no login): list the
+    product's GRANULE folder with the JSON API, then fetch the file. False if anything is missing.'''
+    import requests
+    m = _S2_TILE_RE.search(product_id)
+    if m is None:
+        return False
+    zone, band, square = m.groups()
+    bucket = S2_GCS_BUCKET.replace('gs://', '')
+    prefix = f'tiles/{zone}/{band}/{square}/{product_id}.SAFE/GRANULE/'
+    try:
+        r = requests.get(f'{_GCS_HTTP}/storage/v1/b/{bucket}/o',
+                         params={'prefix': prefix, 'matchGlob': '**/MTD_TL.xml', 'fields': 'items(name)'}, timeout=60)
+        if r.status_code != 200:
+            return False
+        names = [it['name'] for it in r.json().get('items', []) if it['name'].endswith('/MTD_TL.xml')]
+        if not names:
+            return False
+        r = requests.get(f'{_GCS_HTTP}/{bucket}/{names[0]}', timeout=120)
+        if r.status_code != 200 or not r.content.lstrip().startswith(b'<'):
+            return False
+    except Exception as e:
+        print(f'{product_id}: MTD_TL over HTTPS failed ({e}), trying gsutil')
+        return False
+    tmp = f'{dst_file}.{os.getpid()}.part'
+    with open(tmp, 'wb') as f:
+        f.write(r.content)
+    os.replace(tmp, dst_file)
+    return True
+
+
+def _cache_put(src_file, cached):
+    try:
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        tmp = f'{cached}.{os.getpid()}.part'
+        shutil.copyfile(src_file, tmp)
+        os.replace(tmp, cached)                 ## atomic: several downloaders may share the cache
+    except OSError as e:
+        print(f'could not cache {os.path.basename(cached)}: {e}')
+
+
+_OBSGEO_MEMO = {}
+
+
+def _obsgeo_cache_file(proid):
+    return os.path.join(MTD_CACHE_DIR, f'{proid}_obsgeo.npz') if (MTD_CACHE_DIR and proid) else None
+
+
 def get_obsgeo(pickle_file):
+    '''(sza, vza, phi, transform_60, epsg) of the granule, on its 60 m grid.
+
+    The interpolation of the 5 km angle grids to 60 m (griddata, ~3 s a granule) used to be redone for every AOI cell
+    of the granule - most of the merge time. The result is the same for all of them, so it is kept per product: in
+    memory, and as .npz next to the cached MTD_TL.xml when a cache folder is set (shared by every process).'''
+    proid = get_prodid(pickle_file)
+    if proid is not None and proid in _OBSGEO_MEMO:
+        return _OBSGEO_MEMO[proid]
+    npz = _obsgeo_cache_file(proid)
+    if npz and os.path.exists(npz):
+        try:
+            z = np.load(npz, allow_pickle=False)
+            from rasterio.transform import Affine
+            out = (z['sza'], z['vza'], z['phi'], Affine(*z['transform'].tolist()), str(z['epsg']))
+            _OBSGEO_MEMO[proid] = out
+            return out
+        except Exception as e:
+            print(f'ignoring unreadable {os.path.basename(npz)}: {e}')
+    out = _get_obsgeo(pickle_file, proid)
+    if proid is not None:
+        _OBSGEO_MEMO[proid] = out
+    if npz:
+        try:
+            tmp = f'{npz}.{os.getpid()}.part.npz'
+            sza, vza, phi, transform, epsg = out
+            np.savez(tmp, sza=sza, vza=vza, phi=phi, transform=np.asarray(tuple(transform)[:6], dtype=float),
+                     epsg=np.asarray(str(epsg)))
+            os.replace(tmp, npz)
+        except OSError as e:
+            print(f'could not cache {os.path.basename(npz)}: {e}')
+    return out
+
+
+def _get_obsgeo(pickle_file, proid):
     mtd_tl_xml_file = pickle_file.replace('_info.pickle', '_MTD_TL.xml')
     if not os.path.exists(mtd_tl_xml_file):
-        proid = get_prodid(pickle_file)
         if proid is None:
             raise OldSentinelFormat(message=pickle_file)
 
-        ## the product id already says where the file is, so go straight to GCS and keep
-        ## the metered index query as a fallback for the products that path misses
-        mtd_tl_xml_url = derive_mtd_tl_url(proid)
-        fetched = _gsutil_cp(mtd_tl_xml_url, mtd_tl_xml_file) if mtd_tl_xml_url else False
+        cached = os.path.join(MTD_CACHE_DIR, f'{proid}_MTD_TL.xml') if MTD_CACHE_DIR else None
+        if cached and os.path.exists(cached):
+            shutil.copyfile(cached, mtd_tl_xml_file)
+        else:
+            ## the product id already says where the file is, so go straight to GCS and keep
+            ## the metered index query as a fallback for the products that path misses
+            fetched = _http_mtd_tl(proid, mtd_tl_xml_file)
+            if not fetched:
+                mtd_tl_xml_url = derive_mtd_tl_url(proid)
+                fetched = _gsutil_cp(mtd_tl_xml_url, mtd_tl_xml_file) if mtd_tl_xml_url else False
 
-        if not fetched:
-            print(f'{proid}: not at the derived path, asking the BigQuery index')
-            mtd_tl_xml_url = query_mtd_tl_url(proid)
-            if mtd_tl_xml_url is None:
-                raise NoEEImageFoundError(ee_source=f'sentinel_2_index: {proid}', date='')
-            fetched = _gsutil_cp(mtd_tl_xml_url, mtd_tl_xml_file)
+            if not fetched:
+                print(f'{proid}: not at the derived path, asking the BigQuery index')
+                mtd_tl_xml_url = query_mtd_tl_url(proid)
+                if mtd_tl_xml_url is None:
+                    raise NoEEImageFoundError(ee_source=f'sentinel_2_index: {proid}', date='')
+                fetched = _gsutil_cp(mtd_tl_xml_url, mtd_tl_xml_file)
 
-        if not fetched:
-            raise GsutilError(f'failed: gsutil cp {mtd_tl_xml_url} {mtd_tl_xml_file}')
+            if not fetched:
+                raise GsutilError(f'failed: gsutil cp {mtd_tl_xml_url} {mtd_tl_xml_file}')
+            if cached:
+                _cache_put(mtd_tl_xml_file, cached)
 
 
 
